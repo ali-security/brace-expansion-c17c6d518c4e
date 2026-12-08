@@ -19,6 +19,16 @@ var escPeriod = '\0PERIOD'+Math.random()+'\0';
 // input is unaffected.
 var EXPANSION_MAX_LENGTH = 4000000;
 
+// `expand` recurses once per level of brace *nesting* - both when expanding a
+// set's comma members and when re-wrapping a set whose body is a single part.
+// The CVE-2026-14257 fix made the *tail* iterative (recursion on `m.post`, one
+// level per chained group), which left nesting depth unbounded: about 3,100
+// levels of `{{{...a,b...}}}` - only ~6KB of input - exhausted the native stack
+// and crashed the process. `EXPANSION_MAX_DEPTH` bounds how deep the parser
+// will follow nesting. It sits far above any realistic pattern and well below
+// the depth at which the stack runs out.
+var EXPANSION_MAX_DEPTH = 1000;
+
 function numeric(str) {
   return parseInt(str, 10) == str
     ? parseInt(str, 10)
@@ -92,13 +102,22 @@ function parseCommaParts(str) {
   }
 }
 
+// An option that is left out or null, or that is NaN, gets its default. Every
+// comparison against NaN is false, so a NaN bound would never be reached:
+// `{ maxDepth: NaN }` overflowed the stack again (CVE-2026-102278). Pass
+// `Infinity` to lift a bound.
+function bound(value, fallback) {
+  return value == null || isNaN(value) ? fallback : value;
+}
+
 function expandTop(str, options) {
   if (!str)
     return [];
 
   options = options || {};
-  var max = options.max == null ? Infinity : options.max;
-  var maxLength = options.maxLength == null ? EXPANSION_MAX_LENGTH : options.maxLength;
+  var max = bound(options.max, Infinity);
+  var maxLength = bound(options.maxLength, EXPANSION_MAX_LENGTH);
+  var maxDepth = bound(options.maxDepth, EXPANSION_MAX_DEPTH);
 
   // I don't know why Bash 4.3 does this, but it does.
   // Anything starting with {} will have the first two bytes preserved
@@ -110,7 +129,7 @@ function expandTop(str, options) {
     str = '\\{\\}' + str.substr(2);
   }
 
-  return expand(escapeBraces(str), max, maxLength, true).map(unescapeBraces);
+  return expand(escapeBraces(str), max, maxLength, maxDepth, 0, true).map(unescapeBraces);
 }
 
 function embrace(str) {
@@ -196,7 +215,14 @@ function expandSequence(body, isAlphaSequence, max, maxLength) {
   return N;
 }
 
-function expand(str, max, maxLength, isTop) {
+function expand(str, max, maxLength, maxDepth, depth, isTop) {
+  // Too deeply nested to keep following: treat the rest as literal, the same
+  // way a group that cannot expand is already handled. Truncating rather than
+  // throwing keeps expansion total, matching `max` and `maxLength`.
+  if (depth > maxDepth) {
+    return [str];
+  }
+
   // Consume the string's top-level brace groups left to right, threading a
   // running set of combined prefixes (`acc`). Expanding the tail iteratively -
   // rather than recursing on `m.post` once per group - keeps the native stack
@@ -272,7 +298,7 @@ function expand(str, max, maxLength, isTop) {
       var n = parseCommaParts(m.body);
       if (n.length === 1) {
         // x{{a,b}}y ==> x{a}y x{b}y
-        n = expand(n[0], max, maxLength, false).map(embrace);
+        n = expand(n[0], max, maxLength, maxDepth, depth + 1, false).map(embrace);
         if (n.length === 1) {
           acc = combine(
             acc,
@@ -303,7 +329,7 @@ function expand(str, max, maxLength, isTop) {
       values = [];
       var valuesLength = 0;
       outer: for (var j = 0; j < n.length; j++) {
-        var expanded = expand(n[j], max, maxLength, false);
+        var expanded = expand(n[j], max, maxLength, maxDepth, depth + 1, false);
         for (var k = 0; k < expanded.length; k++) {
           var v = expanded[k];
           if (dropsEmpties && !v) continue;
